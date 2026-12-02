@@ -55,6 +55,10 @@ MAX_TOOL_RESULT_CHARS = 6000   # keeps the conversation small: cost, and the mod
 MAX_LOG_ROWS = 50
 LOGS_QUERY_WAIT_SECONDS = 25
 MAX_OUTPUT_TOKENS = 2000       # the report is ~200 words; tool calls are short
+# Minutes without a poll cycle before a camera counts as silent. Checked against
+# 14 days of cycles (2026-11-18..12-02): wired cameras never went over 49
+# minutes outside an outage (long downloads delay the next cycle).
+SILENT_MINUTES = 60
 
 cloudwatch = boto3.client("cloudwatch")
 logs = boto3.client("logs")
@@ -90,7 +94,10 @@ Wi-Fi via an extender).
 - AWS/Lambda Errors and Invocations (dimension FunctionName), AWS/Logs IncomingLogEvents (dimension LogGroupName).
 
 ## Alarms
-- tapo-poller-heartbeat-<camera>: no PollCycleCompleted for 30 minutes: that camera's thread, or the whole poller/Pi, is down.
+- tapo-poller-heartbeat-<camera>: no PollCycleCompleted arrived from that camera. It fires about 90 minutes after the camera's last \
+cycle (CloudWatch looks back over extra periods when data is missing). An outage that hits every camera raises these alarms one by \
+one over several minutes, so the first one can look like a single camera. A missing heartbeat only says that nothing reached AWS: \
+a hung poller, a Pi without power, a broken home network and an internet outage all look the same from here.
 - tapo-poller-errors-<camera>: wired cameras erroring for ~1 hour; the C660 erroring in each of the last 4 hours.
 - tapo-no-uploads-6h: no clip processed for 6 hours across all cameras. Quiet nights can do this; the poller alarms catch a broken \
 poller sooner, so this one matters most when the poller looks healthy (then suspect the processor or its S3 trigger).
@@ -119,8 +126,13 @@ than a dead extender or an empty battery. Suggest checking the extender's status
 - All cameras failing auth at once: the shared camera password changed and the poller's config is stale. "Invalid authentication \
 data" or "Incorrect device_confirm value" = wrong password. "Expecting value: line 1 column 1" usually = the camera's login lockout \
 (repeated failed logins), or a different device at that IP. Never suggest repeated login attempts: they extend the lockout.
-- Every camera's heartbeat failing together, or poller logs silent: the Pi, its network, or the internet is down (power cuts \
-happen; the Pi can boot before the internet is back). After a power cut, log shipping can stay broken while metrics flow.
+- All cameras silent (the "Shared outage" line says ALL CAMERAS SILENT): a power cut at the Pi, the home network or the internet \
+first, the poller process hanging or crashing last: the threads are independent, so a hung thread stops one camera, not all. Name \
+power and internet as the likely causes, with the poller process only as a lesser possibility, and confidence at most medium, because \
+AWS can't tell them apart. Suggest checking power and internet at home first, then whether the Pi answers, then the poller on the \
+Pi. After a power cut the Pi can boot before the internet is back, and log shipping can stay broken while metrics flow.
+- One camera silent while others poll (the "Shared outage" line says NOT SHARED): the Pi, its network and the internet work, and the \
+heartbeat is sent even when a camera is unreachable, so suspect that camera's poller thread hanging.
 - Battery: the C660 auto-pauses downloads below 35% and resumes above 55%, still waking every few hours to read the battery. \
 Winter cold and cloudy days limit solar charging.
 - A camera can be paused or force-polled via a GitHub workflow (camera-override.yml), stored in SSM; an active pause explains \
@@ -494,11 +506,19 @@ def camera_polls(start: datetime, end: datetime) -> str:
         return sum(_datapoints("Tapo/Camera", metric, [{"Name": "CameraName", "Value": camera}], "Sum",
                                start, end, 300).values())
 
-    lines, errored, clean = [], [], []
+    lines, errored, clean, ages = [], [], [], {}
     for camera in CAMERAS:
         cycles, errors, paused = (int(total(m, camera)) for m in ("PollCycleCompleted", "PollCycleErrors", "PollCyclePaused"))
         polled = cycles - paused
-        if cycles == 0:
+        # The counts say whether polls failed, not whether the camera still
+        # polls: on 2026-11-29 cycles from before the outage read as "polling
+        # fine" for cameras that had been silent for over an hour.
+        last = last_cycle(camera, end)
+        age = ages[camera] = (end - last).total_seconds() / 60 if last else float("inf")
+        if age >= SILENT_MINUTES:
+            seen = f"last cycle {_iso(last)}, {age:.0f} min ago" if last else "none in the last 24 h"
+            status = f"SILENT, no poll cycle reaches AWS ({seen})"
+        elif cycles == 0:
             status = "NO poll cycles (thread down, or no cycle due in this window)"
         elif polled <= 0:
             status = "paused, not polled"
@@ -511,14 +531,20 @@ def camera_polls(start: datetime, end: datetime) -> str:
             status = "some polls errored"
         if errors:
             errored.append(camera)
+        if age < SILENT_MINUTES:
+            status += f"; last cycle {age:.0f} min ago"
         lines.append(f"  {camera}: {cycles} cycles, {errors} errors, {paused} paused: {status}")
     fact = (f"- Poll cycles per camera from {_iso(start)} to {_iso(end)} (PollCycleCompleted / PollCycleErrors / "
             "PollCyclePaused sums; one cycle can count up to two errors):\n" + "\n".join(lines))
     fact += (f"\n- Cameras with poll errors in this window: {', '.join(errored) or 'none'}; "
              f"polling without errors: {', '.join(clean) or 'none'}.")
+    fact += shared_outage(ages)
+    all_silent = all(age >= SILENT_MINUTES for age in ages.values())
     # Stated as a verdict, not left to the prompt rule: given only the counts,
     # Nova 2 Lite still blamed the socket in 4 of 5 decoy runs.
-    if "c325_porch" in errored and "c660_street" in clean:
+    if all_silent:
+        pass  # the shared outage explains everything; errors before it don't point at the socket
+    elif "c325_porch" in errored and "c660_street" in clean:
         fact += ("\n- Porch socket: RULED OUT. c325_porch errored but c660_street polled without errors, so the Wi-Fi "
                  "extender (same socket) had power. Look at the porch camera itself, its cable or its switch/router port.")
     elif "c325_porch" in errored and "c660_street" in errored:
@@ -532,6 +558,33 @@ def camera_polls(start: datetime, end: datetime) -> str:
                  "(its power is fine), the C660's Wi-Fi link to it, or the C660 itself (battery, cold).")
     fact += last_battery_reading(end)
     return fact
+
+
+def last_cycle(camera: str, end: datetime) -> datetime | None:
+    """When the camera's last poll cycle in the 24 h before `end` was reported,
+    to 5 minutes: 1-minute data is only kept for 15 days, and an older replay
+    would then read every camera as silent."""
+    points = _datapoints("Tapo/Camera", "PollCycleCompleted", [{"Name": "CameraName", "Value": camera}], "Sum",
+                         end - timedelta(hours=24), end, 300)
+    return max(points) if points else None
+
+
+def shared_outage(ages: dict[str, float]) -> str:
+    """A verdict line on whether the silence is shared by every camera, or ""
+    when nothing is silent. `ages` is minutes since each camera's last cycle."""
+    def minutes(camera):
+        return f"{ages[camera]:.0f} min ago" if ages[camera] != float("inf") else "not in 24 h"
+
+    if all(age >= SILENT_MINUTES for age in ages.values()):
+        return ("\n- Shared outage: ALL CAMERAS SILENT (last cycles: " + ", ".join(f"{c} {minutes(c)}" for c in ages) +
+                "). The camera threads are independent, so one hung thread can't do this. AWS can't tell these apart: a power cut at "
+                "the Pi, the home network, the internet, or the whole poller process (least likely). Confidence at most medium.")
+    silent = [c for c in ages if ages[c] >= SILENT_MINUTES]
+    recent = [c for c in ages if ages[c] < 30]
+    if silent and recent:
+        return (f"\n- Shared outage: NOT SHARED. {', '.join(silent)} silent, but {', '.join(recent)} reported a cycle in the last 30 "
+                "minutes, so the Pi, its network and the internet work. Look at that camera's poller thread.")
+    return ""
 
 
 def last_battery_reading(end: datetime) -> str:
@@ -739,6 +792,8 @@ class TriageError(RuntimeError):
     pass
 
 
+REPEATED_CALL = ("You already made this exact call; its result is above and won't change. "
+                 "Make a different call (e.g. fewer hours or a longer period) or write the report.")
 FINAL_TURN_PROMPT = "Turn limit reached. Don't call any more tools: write the report now with what you have."
 
 
@@ -748,6 +803,7 @@ def investigate(alarm: dict) -> tuple[str, dict]:
               "\n\n" + json.dumps(alarm, indent=1, default=str) + "\n\n" + alarm_context(alarm))
     messages = [{"role": "user", "content": [{"text": prompt}]}]
     stats = {"turns": 0, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0}
+    answered = set()  # successful calls: the model has their result already
 
     for turn in range(MAX_TURNS + 1):
         final_turn = turn == MAX_TURNS
@@ -790,7 +846,15 @@ def investigate(alarm: dict) -> tuple[str, dict]:
         results = []
         for use in tool_uses:
             stats["tool_calls"] += 1
-            result, is_error = run_tool(use["name"], use.get("input"))
+            call = (use["name"], json.dumps(use.get("input"), sort_keys=True, default=str))
+            # 2026-11-30: one run made the same truncated 72 h call 8 times, up
+            # to the turn limit (264K tokens). A failed call may be retried.
+            if call in answered:
+                result, is_error = REPEATED_CALL, True
+            else:
+                result, is_error = run_tool(use["name"], use.get("input"))
+                if not is_error:
+                    answered.add(call)
             logger.info(f"Tool {use['name']} {json.dumps(use.get('input'))} -> {len(result)} chars{' (error)' if is_error else ''}")
             results.append({"toolResult": {
                 "toolUseId": use["toolUseId"],

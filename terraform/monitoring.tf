@@ -99,15 +99,19 @@ resource "aws_cloudwatch_metric_alarm" "poller_heartbeat" {
   for_each = toset(local.tapo_camera_names)
 
   alarm_name        = "tapo-poller-heartbeat-${each.value}"
-  alarm_description = "No poll cycle reported for ${each.value} in 30 minutes — poller thread may be dead or hung"
+  alarm_description = "No poll cycle from ${each.value} reached AWS for about 90 minutes: the Pi, its power, the home network, the internet, or the poller is down"
   namespace         = "Tapo/Camera"
   metric_name       = "PollCycleCompleted"
   dimensions = {
     CameraName = each.value
   }
   statistic = "Sum"
-  period    = 1800 # 30 minutes — a few missed cycles even
-  # on the slowest (night_mode) interval
+  # Fires ~90 minutes after the last cycle, not 30: with every datapoint
+  # missing, CloudWatch looks back over extra periods before it applies
+  # treat_missing_data (seen 2026-11-29: 90-92 minutes on all four). Don't
+  # shorten it with FILL(m, 0): a camera can go ~50 minutes between cycles
+  # during long downloads, and this alarm would fire on each.
+  period              = 1800
   evaluation_periods  = 1
   threshold           = 1
   comparison_operator = "LessThanThreshold"
