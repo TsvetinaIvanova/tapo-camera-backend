@@ -594,7 +594,7 @@ def test_poll_counts_per_camera_separate_the_porch_camera_from_the_socket(triage
     context = triage.alarm_context(math_errors_alarm())
     assert "Poll cycles per camera from" in context
     assert "c325_porch: 4 cycles, 4 errors, 0 paused: FAILING (every poll errored)" in context
-    assert "c660_street: 4 cycles, 0 errors, 0 paused: polling fine (no errors)" in context
+    assert "c660_street: 4 cycles, 0 errors, 0 paused: polling fine (no errors); last cycle" in context
     assert "c225_garage: 4 cycles, 1 errors, 0 paused: some polls errored" in context
     assert "Cameras with poll errors in this window: c225_garage, c325_porch; polling without errors: c325_back, c660_street." in context
     assert "Porch socket: RULED OUT." in context
@@ -622,7 +622,8 @@ def test_c660_failing_alone_clears_the_socket_and_dates_the_last_contact(triage,
     starts = _aligned_window(triage, 14400)(1)
     for cam in ("c225_garage", "c325_back", "c325_porch", "c660_street"):
         _put_at("PollCycleCompleted", 4, starts[0], [("CameraName", cam)])
-    _put_at("PollCycleErrors", 4, starts[0], [("CameraName", "c660_street")])
+        _put_at("PollCycleCompleted", 1, triage.WINDOW_END - timedelta(minutes=20), [("CameraName", cam)])  # still polling
+    _put_at("PollCycleErrors", 5, starts[0], [("CameraName", "c660_street")])
     last = triage.WINDOW_END - timedelta(hours=14, minutes=30)
     boto3.client("cloudwatch").put_metric_data(Namespace="Tapo/Camera", MetricData=[{
         "MetricName": "BatteryPercent", "Dimensions": [{"Name": "CameraName", "Value": "c660_street"}],
@@ -641,13 +642,75 @@ def test_no_battery_reading_is_stated(triage):
 
 def test_poll_counts_flag_paused_and_silent_cameras(triage):
     starts = _aligned_window(triage, 3600)(2)
-    _put_at("PollCycleCompleted", 2, starts[0], [("CameraName", "c660_street")])
-    _put_at("PollCyclePaused", 2, starts[0], [("CameraName", "c660_street")])
+    _put_at("PollCycleCompleted", 2, starts[1], [("CameraName", "c660_street")])
+    _put_at("PollCyclePaused", 2, starts[1], [("CameraName", "c660_street")])
 
     context = triage.alarm_context(no_uploads_alarm())
     assert "c660_street: 2 cycles, 0 errors, 2 paused: paused, not polled" in context
-    assert "c225_garage: 0 cycles, 0 errors, 0 paused: NO poll cycles" in context
+    assert "c225_garage: 0 cycles, 0 errors, 0 paused: SILENT, no poll cycle reaches AWS (none in the last 24 h)" in context
     assert "Porch socket:" not in context
+    assert "ALL CAMERAS SILENT" not in context
+
+
+def _heartbeat_alarm(camera):
+    return {"AlarmName": f"tapo-poller-heartbeat-{camera}", "NewStateValue": "ALARM",
+            "NewStateReason": "Threshold Crossed: no datapoints were received for 1 period and 1 missing datapoint "
+                              "was treated as [Breaching].",
+            "Trigger": {"MetricName": "PollCycleCompleted", "Namespace": "Tapo/Camera", "Statistic": "SUM",
+                        "Dimensions": [{"name": "CameraName", "value": camera}], "Period": 1800, "EvaluationPeriods": 1,
+                        "ComparisonOperator": "LessThanThreshold", "Threshold": 1.0, "TreatMissingData": "breaching"}}
+
+
+def _put_cycles(triage, camera, *minutes_ago):
+    for m in minutes_ago:  # _put_at adds 5 minutes
+        _put_at("PollCycleCompleted", 1, triage.WINDOW_END - timedelta(minutes=m + 5), [("CameraName", camera)])
+
+
+def test_cycles_before_an_outage_are_not_polling_fine(triage, monkeypatch):
+    # 2026-11-29 20:11: every camera had cycles inside the 2 h window, but none
+    # for 78-92 minutes; the facts said "polling fine" and the report blamed a hung thread.
+    monkeypatch.setattr(triage, "CAMERAS", ["c225_garage", "c325_back", "c325_porch"])
+    _aligned_window(triage, 1800)
+    for camera, last in (("c225_garage", 89), ("c325_back", 81), ("c325_porch", 78)):
+        _put_cycles(triage, camera, last, last + 15)
+    _put_at("PollCycleErrors", 1, triage.WINDOW_END - timedelta(minutes=100), [("CameraName", "c325_porch")])
+
+    context = triage.alarm_context(_heartbeat_alarm("c225_garage"))
+    assert "polling fine" not in context
+    assert "polling without errors: none" in context
+    assert "Shared outage: ALL CAMERAS SILENT" in context and "Confidence at most medium" in context
+    assert "Porch socket:" not in context  # errors before the outage don't point at the socket
+
+
+def test_one_silent_camera_is_not_a_shared_outage(triage, monkeypatch):
+    monkeypatch.setattr(triage, "CAMERAS", ["c225_garage", "c325_back", "c325_porch"])
+    _aligned_window(triage, 1800)
+    _put_cycles(triage, "c225_garage", 91)
+    _put_cycles(triage, "c325_back", 10)
+    _put_cycles(triage, "c325_porch", 12)
+
+    context = triage.alarm_context(_heartbeat_alarm("c225_garage"))
+    assert "Shared outage: NOT SHARED. c225_garage silent, but c325_back, c325_porch reported" in context
+    assert "ALL CAMERAS SILENT" not in context
+
+
+def test_repeated_identical_call_is_refused_but_a_failed_one_may_be_retried(triage, monkeypatch):
+    calls = []
+
+    def flaky(args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("throttled")
+        return "no alarms"
+
+    monkeypatch.setitem(triage.TOOL_FUNCTIONS, "list_alarms", flaky)
+    triage.bedrock = FakeBedrock(*[response([tool_block("list_alarms", {})], "tool_use")] * 3,
+                                 response([text_block("Summary: done.")], "end_turn"))
+    triage.lambda_handler(alarm_event(), None)
+
+    assert len(calls) == 2  # failed, retried, then refused
+    last = triage.bedrock.requests[-1]["messages"][-1]["content"][0]["toolResult"]
+    assert last["status"] == "error" and "already made this exact call" in last["content"][0]["text"]
 
 
 def test_poll_count_failure_becomes_a_note(triage, monkeypatch):
