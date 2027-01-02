@@ -80,16 +80,13 @@ poll delays uploads but doesn't lose clips (unless the SD card overwrites old fo
 - Each S3 upload triggers the Lambda `tapo-clip-processor` (ffmpeg thumbnail, then a DynamoDB row; it logs \
 "Metadata written for <camera>").
 - A query Lambda behind API Gateway serves clips to a web page; it isn't involved in alerting.
-- Cameras (camera_id): c225_garage (wired), c325_back (wired), c325_porch (wired), c660_street (battery + solar, outdoor, \
-Wi-Fi via an extender).
-- Wired cameras poll every 15 minutes. The C660 polls less often and hourly at night (night mode slows polling, never stops it).
+- Cameras (camera_id): c225_garage, c325_back, c325_porch, all wired. They poll every 15 minutes.
 - All times are UTC.
 
 ## Metrics (namespace Tapo/Camera, dimension CameraName unless noted)
 - PollCycleCompleted: heartbeat, one per poll cycle, also when the cycle was skipped on purpose (paused).
 - PollCycleErrors: poll cycles that failed (camera unreachable, auth or download failure).
 - PollCyclePaused: cycles skipped by a manual pause or low-battery auto-pause.
-- BatteryPercent: battery cameras only.
 - ClipsProcessed (no dimension): clips the processor finished, from its log line; 0 when none.
 - AWS/Lambda Errors and Invocations (dimension FunctionName), AWS/Logs IncomingLogEvents (dimension LogGroupName).
 
@@ -98,31 +95,15 @@ Wi-Fi via an extender).
 cycle (CloudWatch looks back over extra periods when data is missing). An outage that hits every camera raises these alarms one by \
 one over several minutes, so the first one can look like a single camera. A missing heartbeat only says that nothing reached AWS: \
 a hung poller, a Pi without power, a broken home network and an internet outage all look the same from here.
-- tapo-poller-errors-<camera>: wired cameras erroring for ~1 hour; the C660 erroring in each of the last 4 hours.
+- tapo-poller-errors-<camera>: the camera erroring in two 30-minute windows in a row (~1 hour).
 - tapo-no-uploads-6h: no clip processed for 6 hours across all cameras. Quiet nights can do this; the poller alarms catch a broken \
 poller sooner, so this one matters most when the poller looks healthy (then suspect the processor or its S3 trigger).
 - tapo-processor-errors: the processor Lambda erroring.
 - tapo-poller-logs-silent: no poller log events for an hour: log shipping broke, or the poller is down (check the heartbeats).
-- tapo-battery-low-c660_street: battery below 25% even though auto-pause starts at 35%.
 
 ## Known patterns (check these first)
-- The C660 drops Wi-Fi between wakes and loses ~10-15% of polls ("No route to host", timeouts); it self-heals. Occasional, \
-non-consecutive "STORAGE_NOT_EXIST" (-71114) on the C660 is normal.
-- The porch socket powers exactly two devices: c325_porch and the Wi-Fi extender. c660_street is NOT plugged in \
-anywhere (battery + solar); it reaches the network only through that extender. If the porch socket loses power, c325_porch \
-goes offline (no power) and c660_street loses its network path (no extender, though it still has power): both fail together \
-with "No route to host" while the other cameras stay fine (it happened 2026-11-17..19). Describe it that way: the socket \
-powers the porch camera and the extender, and the C660 depends on the extender.
-  This pattern REQUIRES c660_street to be failing in the same window. The first message's "Porch socket" line decides \
-it in code: if it says RULED OUT, the porch socket and the extender have power, so never name either as a cause, not even \
-as possible or probable; the cause is the porch camera itself, its cable, or its switch/router port. One scattered C660 \
-error hours earlier is its normal Wi-Fi noise, not this pattern.
-- c660_street failing alone (the "Porch socket" line says HAS POWER): the socket is not the cause, so never say the extender \
-lost power. The candidates are the extender itself failing (it can hang while powered), the C660's Wi-Fi link, or the C660 \
-itself (battery: cold below ~5 °C cuts capacity, and a cold Li-ion can shut down while still reporting a fair percentage). \
-Name them as possibilities unless the evidence separates them: the "c660_street battery" line gives the last reading and \
-when the poller last reached the camera; occasional successful polls between failures point at a weak Wi-Fi link rather \
-than a dead extender or an empty battery. Suggest checking the extender's status light and the camera in the Tapo app.
+- The porch socket powers c325_porch and a Wi-Fi extender; no camera uses the extender now. c325_porch failing alone \
+with "No route to host" points at its power (that socket), its cable or its switch/router port.
 - All cameras failing auth at once: the shared camera password changed and the poller's config is stale. "Invalid authentication \
 data" or "Incorrect device_confirm value" = wrong password. "Expecting value: line 1 column 1" usually = the camera's login lockout \
 (repeated failed logins), or a different device at that IP. Never suggest repeated login attempts: they extend the lockout.
@@ -133,8 +114,6 @@ AWS can't tell them apart. Suggest checking power and internet at home first, th
 Pi. After a power cut the Pi can boot before the internet is back, and log shipping can stay broken while metrics flow.
 - One camera silent while others poll (the "Shared outage" line says NOT SHARED): the Pi, its network and the internet work, and the \
 heartbeat is sent even when a camera is unreachable, so suspect that camera's poller thread hanging.
-- Battery: the C660 auto-pauses downloads below 35% and resumes above 55%, still waking every few hours to read the battery. \
-Winter cold and cloudy days limit solar charging.
 - A camera can be paused or force-polled via a GitHub workflow (camera-override.yml), stored in SSM; an active pause explains \
 missing downloads (but not a missing heartbeat).
 
@@ -155,7 +134,7 @@ or emitter is broken. Don't invent a mechanism (delays, catching up) to reconcil
 - Every Evidence line must come from a tool result or the alarm's metric. Don't claim anything about a camera, function or time \
 range you didn't query.
 - Confidence: high only when the evidence directly explains why this alarm fired; medium when it fits but something is unchecked; \
-low otherwise. A known pattern (e.g. scattered C660 errors) is background, not a cause, unless it explains this alarm's metric.
+low otherwise. A known pattern is background, not a cause, unless it explains this alarm's metric.
 - Only suggest actions the owner can take: check a device's power or network, look at `journalctl -u tapo-poller` or restart it \
 (`sudo systemctl restart tapo-poller`) on the Pi, run the camera-override workflow, or wait. Never suggest commands that delete data, \
 and never suggest disabling, deleting or loosening an alarm (each one covers a failure nothing else catches).
@@ -169,7 +148,7 @@ Suggested action: what to do now, or "none, likely self-heals" with when to chec
 
 QUERY_LOGS_DESCRIPTION = (
     "Run a CloudWatch Logs Insights query on one log group over the last N hours and return up to %d rows. "
-    "Example query: fields @timestamp, @message | filter @message like /c660_street/ and @message like /ERROR|❌/ "
+    "Example query: fields @timestamp, @message | filter @message like /c325_porch/ and @message like /ERROR|❌/ "
     "| sort @timestamp desc | limit 30" % MAX_LOG_ROWS
 )
 
@@ -187,7 +166,7 @@ TOOLS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "alarm_name": {"type": "string", "description": "Alarm name, e.g. tapo-poller-errors-c660_street"},
+                "alarm_name": {"type": "string", "description": "Alarm name, e.g. tapo-poller-errors-c325_porch"},
                 "hours_back": {"type": "integer", "description": "1 to 336"},
             },
             "required": ["alarm_name", "hours_back"],
@@ -206,7 +185,7 @@ TOOLS = [
                 "metric_name": {"type": "string", "description": "e.g. PollCycleErrors"},
                 "dimensions": {
                     "type": "array",
-                    "description": "e.g. [{\"name\": \"CameraName\", \"value\": \"c660_street\"}]; empty for ClipsProcessed. "
+                    "description": "e.g. [{\"name\": \"CameraName\", \"value\": \"c325_porch\"}]; empty for ClipsProcessed. "
                                    "Only CameraName may repeat (one series per camera)",
                     "items": {
                         "type": "object",
@@ -499,8 +478,8 @@ def _condition_check(trigger: dict, metrics: list[dict], expression: str | None,
 def camera_polls(start: datetime, end: datetime) -> str:
     """Each camera's poll cycles, errors and pauses between start and end, as
     one fact line. The decoy eval (the porch camera failing alone) showed that
-    both models matched "porch errors" to the shared-socket pattern without
-    checking whether the C660 failed too, so code states which cameras fail."""
+    both models matched errors to a known pattern without checking the other
+    cameras, so code states which cameras fail."""
     def total(metric, camera):
         # 5-minute periods summed up, so alignment can't split or drop a datapoint.
         return sum(_datapoints("Tapo/Camera", metric, [{"Name": "CameraName", "Value": camera}], "Sum",
@@ -539,24 +518,6 @@ def camera_polls(start: datetime, end: datetime) -> str:
     fact += (f"\n- Cameras with poll errors in this window: {', '.join(errored) or 'none'}; "
              f"polling without errors: {', '.join(clean) or 'none'}.")
     fact += shared_outage(ages)
-    all_silent = all(age >= SILENT_MINUTES for age in ages.values())
-    # Stated as a verdict, not left to the prompt rule: given only the counts,
-    # Nova 2 Lite still blamed the socket in 4 of 5 decoy runs.
-    if all_silent:
-        pass  # the shared outage explains everything; errors before it don't point at the socket
-    elif "c325_porch" in errored and "c660_street" in clean:
-        fact += ("\n- Porch socket: RULED OUT. c325_porch errored but c660_street polled without errors, so the Wi-Fi "
-                 "extender (same socket) had power. Look at the porch camera itself, its cable or its switch/router port.")
-    elif "c325_porch" in errored and "c660_street" in errored:
-        fact += ("\n- Porch socket: POSSIBLE. c325_porch and c660_street both errored in this window; check that their "
-                 "errors overlap in time and that the other cameras were fine.")
-    elif "c660_street" in errored and "c325_porch" in clean:
-        # 2026-11-26: the C660 failed alone and a report blamed the extender's
-        # socket, although the porch camera on that socket polled fine.
-        fact += ("\n- Porch socket: HAS POWER. c660_street errored but c325_porch (same socket as the extender) polled "
-                 "without errors, so the socket is not the cause. Still possible: the extender itself failed or hung "
-                 "(its power is fine), the C660's Wi-Fi link to it, or the C660 itself (battery, cold).")
-    fact += last_battery_reading(end)
     return fact
 
 
@@ -585,20 +546,6 @@ def shared_outage(ages: dict[str, float]) -> str:
         return (f"\n- Shared outage: NOT SHARED. {', '.join(silent)} silent, but {', '.join(recent)} reported a cycle in the last 30 "
                 "minutes, so the Pi, its network and the internet work. Look at that camera's poller thread.")
     return ""
-
-
-def last_battery_reading(end: datetime) -> str:
-    """The C660's last BatteryPercent in the 3 days before `end`. It is only
-    sent when a session with the camera worked, so it also dates the last
-    successful contact."""
-    points = _datapoints("Tapo/Camera", "BatteryPercent", [{"Name": "CameraName", "Value": "c660_street"}],
-                         "Minimum", end - timedelta(days=3), end, 300)
-    if not points:
-        return "\n- c660_street battery: no reading in the last 3 days (no successful session, or auto-paused)."
-    ts = max(points)
-    hours = (end - ts).total_seconds() / 3600
-    return (f"\n- c660_street battery: last reading {points[ts]:g}% at {_iso(ts)}, {hours:.1f} h before {_iso(end)} "
-            "(read in every successful session, so this is also the last time the poller reached the camera).")
 
 
 def alarm_context(alarm: dict) -> str:
@@ -650,7 +597,7 @@ def alarm_context(alarm: dict) -> str:
         evaluated = _alarm_metrics(trigger)[2] * int(trigger.get("EvaluationPeriods", 1))
     except Exception:
         evaluated = 0
-    # The alarm's evaluation window, 2 to 24 hours (the C660 polls hourly at night).
+    # The alarm's evaluation window, 2 to 24 hours (a few 15-minute cycles per camera at least).
     end = window_end()
     try:
         facts.append(camera_polls(end - timedelta(seconds=min(max(evaluated, 2 * 3600), 24 * 3600)), end))
