@@ -580,9 +580,8 @@ def test_unparseable_override_is_passed_through(triage):
     assert "pause please" in result and "couldn't parse" in result
 
 
-def test_poll_counts_per_camera_separate_the_porch_camera_from_the_socket(triage, monkeypatch):
-    # The decoy eval: the porch camera fails alone while the C660 (on the
-    # porch socket's extender) polls fine, which rules out the socket.
+def test_poll_counts_per_camera_say_which_cameras_fail(triage, monkeypatch):
+    # The decoy eval: the porch camera fails alone while the others poll fine.
     monkeypatch.setattr(triage, "CAMERAS", ["c225_garage", "c325_back", "c325_porch", "c660_street"])
     starts = _aligned_window(triage, 1800)(2)
     for ts in starts:
@@ -597,47 +596,7 @@ def test_poll_counts_per_camera_separate_the_porch_camera_from_the_socket(triage
     assert "c660_street: 4 cycles, 0 errors, 0 paused: polling fine (no errors); last cycle" in context
     assert "c225_garage: 4 cycles, 1 errors, 0 paused: some polls errored" in context
     assert "Cameras with poll errors in this window: c225_garage, c325_porch; polling without errors: c325_back, c660_street." in context
-    assert "Porch socket: RULED OUT." in context
-
-
-def test_poll_counts_keep_the_porch_socket_open_when_both_fail(triage, monkeypatch):
-    # The 2026-11-17 outage: the porch camera and the C660 fail together.
-    monkeypatch.setattr(triage, "CAMERAS", ["c225_garage", "c325_back", "c325_porch", "c660_street"])
-    starts = _aligned_window(triage, 1800)(2)
-    for ts in starts:
-        for cam in ("c225_garage", "c325_back", "c325_porch", "c660_street"):
-            _put_at("PollCycleCompleted", 2, ts, [("CameraName", cam)])
-        for cam in ("c325_porch", "c660_street"):
-            _put_at("PollCycleErrors", 2, ts, [("CameraName", cam)])
-
-    context = triage.alarm_context(math_errors_alarm())
-    assert "Porch socket: POSSIBLE." in context
-    assert "RULED OUT" not in context
-
-
-def test_c660_failing_alone_clears_the_socket_and_dates_the_last_contact(triage, monkeypatch):
-    # 2026-11-26: the C660 failed alone, the porch camera (same socket as the
-    # extender) polled fine, and a report still blamed the extender's power.
-    monkeypatch.setattr(triage, "CAMERAS", ["c225_garage", "c325_back", "c325_porch", "c660_street"])
-    starts = _aligned_window(triage, 14400)(1)
-    for cam in ("c225_garage", "c325_back", "c325_porch", "c660_street"):
-        _put_at("PollCycleCompleted", 4, starts[0], [("CameraName", cam)])
-        _put_at("PollCycleCompleted", 1, triage.WINDOW_END - timedelta(minutes=20), [("CameraName", cam)])  # still polling
-    _put_at("PollCycleErrors", 5, starts[0], [("CameraName", "c660_street")])
-    last = triage.WINDOW_END - timedelta(hours=14, minutes=30)
-    boto3.client("cloudwatch").put_metric_data(Namespace="Tapo/Camera", MetricData=[{
-        "MetricName": "BatteryPercent", "Dimensions": [{"Name": "CameraName", "Value": "c660_street"}],
-        "Value": 53, "Timestamp": last}])
-
-    context = triage.alarm_context(ratio_errors_alarm())
-    assert "Porch socket: HAS POWER." in context and "the extender itself failed" in context
-    assert "RULED OUT" not in context and "POSSIBLE" not in context
-    assert "c660_street battery: last reading 53% at" in context and "14.5 h before" in context
-
-
-def test_no_battery_reading_is_stated(triage):
-    _aligned_window(triage, 3600)
-    assert "c660_street battery: no reading in the last 3 days" in triage.alarm_context(no_uploads_alarm())
+    assert "Porch socket" not in context  # that verdict left with the C660
 
 
 def test_poll_counts_flag_paused_and_silent_cameras(triage):
@@ -648,7 +607,6 @@ def test_poll_counts_flag_paused_and_silent_cameras(triage):
     context = triage.alarm_context(no_uploads_alarm())
     assert "c660_street: 2 cycles, 0 errors, 2 paused: paused, not polled" in context
     assert "c225_garage: 0 cycles, 0 errors, 0 paused: SILENT, no poll cycle reaches AWS (none in the last 24 h)" in context
-    assert "Porch socket:" not in context
     assert "ALL CAMERAS SILENT" not in context
 
 
@@ -679,7 +637,6 @@ def test_cycles_before_an_outage_are_not_polling_fine(triage, monkeypatch):
     assert "polling fine" not in context
     assert "polling without errors: none" in context
     assert "Shared outage: ALL CAMERAS SILENT" in context and "Confidence at most medium" in context
-    assert "Porch socket:" not in context  # errors before the outage don't point at the socket
 
 
 def test_one_silent_camera_is_not_a_shared_outage(triage, monkeypatch):

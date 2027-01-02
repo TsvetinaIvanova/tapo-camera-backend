@@ -81,11 +81,12 @@ resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
 # can't distinguish "poller down" from "quiet night, no clips."
 locals {
   # Keep this in sync with the "name" fields in poller/config.yaml.
+  # c660_street is out (broken, away for repair since 2026-12): add it back
+  # here and to tapo_battery_camera_names if it returns.
   tapo_camera_names = [
     "c225_garage",
     "c325_back",
     "c325_porch",
-    "c660_street",
   ]
 }
 
@@ -134,9 +135,10 @@ resource "aws_cloudwatch_metric_alarm" "poller_heartbeat" {
 # So a window only reliably contains a poll if it's clearly longer than the
 # poll interval. Every replay below is minute by minute over 2026-11-13..27.
 #
-# - Battery cameras: at least 75% of polls failed over the last 4 hours, one
-#   rolling window (FILL(errors, 0) / completed). The C660 polls every 15
-#   minutes by day and hourly at night, and loses ~10-15% of polls to Wi-Fi
+# - Battery cameras (none deployed at the moment; tuned on the C660): at
+#   least 75% of polls failed over the last 4 hours, one
+#   rolling window (FILL(errors, 0) / completed). The C660 polled every 15
+#   minutes by day and hourly at night, and lost ~10-15% of polls to Wi-Fi
 #   drops that self-heal. The earlier "an error in each of 4 hourly periods"
 #   flapped through every night outage: a failed poll takes ~23 s, so polls
 #   are 3623 s apart at night, and once an hour one window fell between two
@@ -236,8 +238,10 @@ resource "aws_cloudwatch_metric_alarm" "poller_errors" {
 # ── Battery alarm ───────────────────────────────────────────
 
 locals {
-  # Cameras with battery_powered: true in poller/config.yaml.
-  tapo_battery_camera_names = ["c660_street"]
+  # Cameras with battery_powered: true in poller/config.yaml. None since the
+  # C660 left; the battery alarm and the ratio error alarm below come back
+  # with the first name added here.
+  tapo_battery_camera_names = []
 }
 
 # Fires when a battery camera's charge drops low, so there's time to pause

@@ -11,7 +11,7 @@ on:
       camera:
         description: Camera
         type: choice
-        options: [c660_street, c225_garage, c325_back, c325_porch]
+        options: [c225_garage, c325_back, c325_porch]
       action:
         description: "pause: don't contact the camera; poll: poll it even if auto-paused; clear: back to normal"
         type: choice

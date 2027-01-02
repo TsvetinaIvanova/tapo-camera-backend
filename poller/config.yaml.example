@@ -29,18 +29,22 @@ cameras:
     user: camera_admin
     password: yourpassword
 
-  - name: c660_street
-    ip: 192.168.68.101
-    user: camera_admin
-    password: yourpassword
-    interval_seconds: 900      # optional; overrides poller.interval_seconds
-    night_mode:                # optional; slows polling, never stops it
-      enabled: true
-      start_hour: 22           # the Pi's local hour, 0-23
-      end_hour: 6              # may wrap past midnight
-      interval_seconds: 3600   # optional; defaults to the camera's interval
-    battery_powered: true      # read the battery each poll, emit BatteryPercent
-    auto_pause:                # optional; needs battery_powered
-      pause_below_percent: 35  # stop downloading below this
-      resume_above_percent: 55 # start again above this
-      probe_interval_seconds: 10800  # while paused, check the battery every 3 h
+  # Not deployed: c660_street broke (2026-12) and is away for repair. It stays
+  # here as the example of a battery camera. To bring it back, uncomment it
+  # and add it to tapo_camera_names and tapo_battery_camera_names in
+  # terraform/monitoring.tf.
+  # - name: c660_street
+  #   ip: 192.168.68.101
+  #   user: camera_admin
+  #   password: yourpassword
+  #   interval_seconds: 900      # optional; overrides poller.interval_seconds
+  #   night_mode:                # optional; slows polling, never stops it
+  #     enabled: true
+  #     start_hour: 22           # the Pi's local hour, 0-23
+  #     end_hour: 6              # may wrap past midnight
+  #     interval_seconds: 3600   # optional; defaults to the camera's interval
+  #   battery_powered: true      # read the battery each poll, emit BatteryPercent
+  #   auto_pause:                # optional; needs battery_powered
+  #     pause_below_percent: 35  # stop downloading below this
+  #     resume_above_percent: 55 # start again above this
+  #     probe_interval_seconds: 10800  # while paused, check the battery every 3 h

@@ -10,7 +10,7 @@ Cameras (the names are used as `camera_id`, S3 prefixes and CloudWatch dimension
 - `c225_garage` 192.168.68.105 (wired, `timeCorrection=1`)
 - `c325_back` 192.168.68.103 (wired)
 - `c325_porch` 192.168.68.100 (wired)
-- `c660_street` 192.168.68.101 (battery-powered, outdoor, slow Wi-Fi, partially captures a public road)
+- `c660_street` 192.168.68.101 (battery-powered, outdoor, slow Wi-Fi, partially captures a public road). **Removed since 2027-01** (broken, away for repair, may never return): not in `config.yaml`, Terraform's camera lists or the triage agent. Its name stays reserved; its battery, auto-pause and ratio-alarm support stays in the code for any battery camera.
 
 All cameras use the same Tapo camera account (`camera_admin`) and password. Third-party compatibility must stay enabled in the Tapo app.
 
